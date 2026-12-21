@@ -27,14 +27,14 @@
     "@biomejs/biome": "^2.6.10",
     "@tailwindcss/vite": "^4.1.7",
     "@types/node": "^26.6.11",
-    "@types/react": "^19.1.6",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.1.5",
     "@vitejs/plugin-react": "^5.2.0",
     "cheerio": "^1.1.0",
     "sharp": "^0.35.6",
     "tailwindcss": "^4.1.7",
-    "tsx": "^4.19.4",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }
