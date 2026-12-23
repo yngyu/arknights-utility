@@ -9,8 +9,8 @@ import {
 import {
   type ChangeEvent,
   type DragEvent,
-  useCallback,
   useEffect,
+  useEffectEvent,
   useRef,
   useState,
 } from 'react';
@@ -26,6 +26,28 @@ interface PasteDropZoneProps {
 }
 
 const ACCEPTED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+type OcrExtractionOutcome =
+  { ok: true; result: OcrResult } | { ok: false; errorMessage: string };
+
+async function runOcrExtraction(
+  blob: Blob,
+  onProgress: (progress: OcrProgress) => void,
+): Promise<OcrExtractionOutcome> {
+  try {
+    const result = await extractRecruitTagsFromImage(blob, onProgress);
+    return { ok: true, result };
+  } catch (err) {
+    console.error('OCR failed:', err);
+    return {
+      ok: false,
+      errorMessage:
+        err instanceof Error
+          ? err.message
+          : '画像解析中にエラーが発生しました。',
+    };
+  }
+}
 
 export function PasteDropZone({ onTagsDetected }: PasteDropZoneProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -44,49 +66,45 @@ export function PasteDropZone({ onTagsDetected }: PasteDropZoneProps) {
     };
   }, [previewUrl]);
 
-  const handleImageBlob = useCallback(
-    async (blob: Blob) => {
-      if (busyRef.current) return;
-      if (blob.type && !ACCEPTED_MIME_TYPES.has(blob.type)) {
-        setError('PNG / JPEG / WebP 形式の画像を使用してください。');
-        return;
-      }
+  const handleImageBlob = async (blob: Blob) => {
+    if (busyRef.current) return;
+    if (blob.type && !ACCEPTED_MIME_TYPES.has(blob.type)) {
+      setError('PNG / JPEG / WebP 形式の画像を使用してください。');
+      return;
+    }
 
-      busyRef.current = true;
-      setError(null);
-      setLastResult(null);
-      setShowDebug(false);
+    busyRef.current = true;
+    setError(null);
+    setLastResult(null);
+    setShowDebug(false);
 
-      const objectUrl = URL.createObjectURL(blob);
-      setPreviewUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return objectUrl;
-      });
+    const objectUrl = URL.createObjectURL(blob);
+    setPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return objectUrl;
+    });
 
-      try {
-        const result = await extractRecruitTagsFromImage(blob, setProgress);
-        setLastResult(result);
-        if (result.tags.length > 0) {
-          onTagsDetected(result.tags);
-        } else {
-          setError(
-            'タグを認識できませんでした。下のデバッグ表示で検出領域を確認するか、手動でタグを選択してください。',
-          );
-        }
-      } catch (err) {
-        console.error('OCR failed:', err);
+    const outcome = await runOcrExtraction(blob, setProgress);
+    busyRef.current = false;
+    setProgress(null);
+
+    if (outcome.ok) {
+      setLastResult(outcome.result);
+      if (outcome.result.tags.length > 0) {
+        onTagsDetected(outcome.result.tags);
+      } else {
         setError(
-          err instanceof Error
-            ? err.message
-            : '画像解析中にエラーが発生しました。',
+          'タグを認識できませんでした。下のデバッグ表示で検出領域を確認するか、手動でタグを選択してください。',
         );
-      } finally {
-        busyRef.current = false;
-        setProgress(null);
       }
-    },
-    [onTagsDetected],
-  );
+    } else {
+      setError(outcome.errorMessage);
+    }
+  };
+
+  const onPasteImage = useEffectEvent((file: File) => {
+    void handleImageBlob(file);
+  });
 
   // Global Ctrl+V paste handler so the user can paste a screenshot anywhere on the page
   useEffect(() => {
@@ -99,7 +117,7 @@ export function PasteDropZone({ onTagsDetected }: PasteDropZoneProps) {
           const file = item.getAsFile();
           if (file) {
             event.preventDefault();
-            void handleImageBlob(file);
+            onPasteImage(file);
             return;
           }
         }
@@ -108,7 +126,7 @@ export function PasteDropZone({ onTagsDetected }: PasteDropZoneProps) {
 
     window.addEventListener('paste', onWindowPaste);
     return () => window.removeEventListener('paste', onWindowPaste);
-  }, [handleImageBlob]);
+  }, []);
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];

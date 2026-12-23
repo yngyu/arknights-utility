@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Layout, type ToolTab } from './components/Layout.tsx';
 import { BaseOptimizerPage } from './features/base/components/BaseOptimizerPage.tsx';
 import type { BaseDataset } from './features/base/types.ts';
@@ -25,6 +25,18 @@ function pathForTab(tab: ToolTab): string {
     default:
       return '/';
   }
+}
+
+function countValidOwned(
+  dataset: OperatorDataset | null,
+  ownedIds: ReadonlySet<string>,
+): number {
+  if (!dataset) return ownedIds.size;
+  let count = 0;
+  for (const op of dataset.operators) {
+    if (ownedIds.has(op.id)) count += 1;
+  }
+  return count;
 }
 
 export function App() {
@@ -99,14 +111,7 @@ export function App() {
     return () => controller.abort();
   }, []);
 
-  const ownedValidCount = useMemo(() => {
-    if (!operatorDataset) return roster.ownedIds.size;
-    let count = 0;
-    for (const op of operatorDataset.operators) {
-      if (roster.ownedIds.has(op.id)) count += 1;
-    }
-    return count;
-  }, [operatorDataset, roster.ownedIds]);
+  const ownedValidCount = countValidOwned(operatorDataset, roster.ownedIds);
 
   const handleSelectTab = (tab: ToolTab) => {
     setActiveTab(tab);

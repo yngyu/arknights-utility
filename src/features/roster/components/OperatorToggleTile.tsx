@@ -1,5 +1,5 @@
 import { Check } from 'lucide-react';
-import { memo, useState } from 'react';
+import { useState } from 'react';
 import { RARITY_STYLE } from '../../recruit/constants.ts';
 import type { Operator } from '../types.ts';
 
@@ -9,7 +9,7 @@ interface OperatorToggleTileProps {
   onToggle: (id: string) => void;
 }
 
-export const OperatorToggleTile = memo(function OperatorToggleTile({
+export function OperatorToggleTile({
   operator,
   owned,
   onToggle,
@@ -55,4 +55,4 @@ export const OperatorToggleTile = memo(function OperatorToggleTile({
       )}
     </button>
   );
-});
+}
