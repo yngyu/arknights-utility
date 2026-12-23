@@ -1,6 +1,6 @@
 {
   "sourceUrl": "https://arknights.wikiru.jp/?%E3%82%AD%E3%83%A3%E3%83%A9%E3%82%AF%E3%82%BF%E3%83%BC%E4%B8%80%E8%A6%A7",
-  "operatorCount": 422,
+  "operatorCount": 423,
   "operators": [
     {
       "id": "op-3a5be3b5d7",
@@ -451,6 +451,15 @@
       "subClass": "破壊者",
       "wikiUrl": "https://arknights.wikiru.jp/?%E3%83%9E%E3%83%89%E3%83%AD%E3%83%83%E3%82%AF",
       "iconPath": "/img/operators/op-c550deb949.webp"
+    },
+    {
+      "id": "op-9176291a92",
+      "name": "メカニスト",
+      "rarity": 6,
+      "operatorClass": "重装",
+      "subClass": "哨戒衛士",
+      "wikiUrl": "https://arknights.wikiru.jp/?%E3%83%A1%E3%82%AB%E3%83%8B%E3%82%B9%E3%83%88",
+      "iconPath": "/img/operators/op-9176291a92.webp"
     },
     {
       "id": "op-40d7e6ea83",
