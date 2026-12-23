@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { FOUR_PATTERNS } from './constants.ts';
 import type {
   WorkerRequestMessage,
@@ -29,6 +29,24 @@ export function patternKey(
 
 export function computeOwnedSignature(ownedIds: ReadonlySet<string>): string {
   return Array.from(ownedIds).sort().join(',');
+}
+
+function buildOperatorById(
+  dataset: BaseDataset | null,
+): Map<string, BaseOperator> {
+  const map = new Map<string, BaseOperator>();
+  if (dataset) {
+    for (const op of dataset.operators) {
+      map.set(op.id, op);
+    }
+  }
+  return map;
+}
+
+function stopWorkers(workers: readonly Worker[]): void {
+  for (const w of workers) {
+    w.terminate();
+  }
 }
 
 export interface BaseOptimizerController {
@@ -66,31 +84,12 @@ export function useBaseOptimizer(
     () => (dataset ? buildOperatorCatalog(dataset.operators) : null),
     [dataset],
   );
-
-  const operatorById = useMemo(() => {
-    const map = new Map<string, BaseOperator>();
-    if (dataset) {
-      for (const op of dataset.operators) {
-        map.set(op.id, op);
-      }
-    }
-    return map;
-  }, [dataset]);
-
-  const ownedBaseOps = useMemo(
-    () => (catalog ? filterOwnedBaseOperators(catalog, ownedIds) : []),
-    [catalog, ownedIds],
-  );
-
-  const ownsFiammetta = useMemo(
-    () => ownedBaseOps.some((o) => o.isFiammetta),
-    [ownedBaseOps],
-  );
-
-  const ownedSignature = useMemo(
-    () => computeOwnedSignature(ownedIds),
-    [ownedIds],
-  );
+  const operatorById = buildOperatorById(dataset);
+  const ownedBaseOps = catalog
+    ? filterOwnedBaseOperators(catalog, ownedIds)
+    : [];
+  const ownsFiammetta = ownedBaseOps.some((o) => o.isFiammetta);
+  const ownedSignature = computeOwnedSignature(ownedIds);
 
   const [useFiammetta, setUseFiammetta] = useState(true);
   const [useSynergySupportRooms, setUseSynergySupportRooms] = useState(true);
@@ -111,36 +110,38 @@ export function useBaseOptimizer(
   const jobIdRef = useRef(0);
   const prevOwnedSignatureRef = useRef(ownedSignature);
 
-  const terminateWorkers = useCallback(() => {
-    for (const w of workersRef.current) {
-      w.terminate();
-    }
+  const terminateWorkers = () => {
+    stopWorkers(workersRef.current);
     workersRef.current = [];
-  }, []);
+  };
 
   useEffect(() => {
-    return () => terminateWorkers();
-  }, [terminateWorkers]);
+    return () => {
+      stopWorkers(workersRef.current);
+      workersRef.current = [];
+    };
+  }, []);
 
   // Reset optimization state ONLY when the owned operator roster actually changes
   useEffect(() => {
     if (prevOwnedSignatureRef.current === ownedSignature) return;
     prevOwnedSignatureRef.current = ownedSignature;
     jobIdRef.current += 1;
-    terminateWorkers();
+    stopWorkers(workersRef.current);
+    workersRef.current = [];
     setRunning(false);
     setResults({});
     setProgressByKey({});
     setWorkerError(null);
-  }, [ownedSignature, terminateWorkers]);
+  }, [ownedSignature]);
 
-  const cancelOptimization = useCallback(() => {
+  const cancelOptimization = () => {
     jobIdRef.current += 1;
     terminateWorkers();
     setRunning(false);
-  }, [terminateWorkers]);
+  };
 
-  const runOptimization = useCallback(() => {
+  const runOptimization = () => {
     if (!dataset || ownedBaseOps.length === 0) return;
 
     terminateWorkers();
@@ -224,16 +225,7 @@ export function useBaseOptimizer(
     }
 
     workersRef.current = spawned;
-  }, [
-    dataset,
-    ownedBaseOps.length,
-    ownedIds,
-    ownsFiammetta,
-    searchDepth,
-    terminateWorkers,
-    useFiammetta,
-    useSynergySupportRooms,
-  ]);
+  };
 
   return {
     operatorById,

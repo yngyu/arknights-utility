@@ -10,9 +10,8 @@ import {
   Square,
   Users,
 } from 'lucide-react';
-import { useMemo } from 'react';
 import { FOUR_PATTERNS, SEARCH_DEPTH_CONFIG } from '../constants.ts';
-import type { BaseDataset } from '../types.ts';
+import type { BaseDataset, PatternOptimizationResult } from '../types.ts';
 import {
   type BaseOptimizerController,
   type PatternKey,
@@ -29,6 +28,22 @@ interface BaseOptimizerPageProps {
   ownedDisplayCount: number;
   totalRosterCount: number;
   onOpenRoster: () => void;
+}
+
+function findTopPatternKey(
+  results: Partial<Record<PatternKey, PatternOptimizationResult>>,
+): PatternKey | null {
+  let bestKey: PatternKey | null = null;
+  let bestSanity = -1;
+  for (const { layout, schedule } of FOUR_PATTERNS) {
+    const k = patternKey(layout, schedule);
+    const r = results[k];
+    if (r?.best.morale.feasible && r.best.totalSanityPerDay > bestSanity) {
+      bestSanity = r.best.totalSanityPerDay;
+      bestKey = k;
+    }
+  }
+  return bestKey;
 }
 
 export function BaseOptimizerPage({
@@ -62,19 +77,7 @@ export function BaseOptimizerPage({
     cancelOptimization,
   } = controller;
 
-  const topPatternKey = useMemo<PatternKey | null>(() => {
-    let bestKey: PatternKey | null = null;
-    let bestSanity = -1;
-    for (const { layout, schedule } of FOUR_PATTERNS) {
-      const k = patternKey(layout, schedule);
-      const r = results[k];
-      if (r?.best.morale.feasible && r.best.totalSanityPerDay > bestSanity) {
-        bestSanity = r.best.totalSanityPerDay;
-        bestKey = k;
-      }
-    }
-    return bestKey;
-  }, [results]);
+  const topPatternKey = findTopPatternKey(results);
 
   const selectedResult = results[selectedKey] ?? null;
 

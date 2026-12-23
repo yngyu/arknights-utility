@@ -1,5 +1,5 @@
 import { Loader2, Search } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { isRecruitTag, MAX_INPUT_TAGS } from '../constants.ts';
 import { calculateRecruitCombinations } from '../logic/recruit.ts';
 import type { RecruitDataset, RecruitTag } from '../types.ts';
@@ -29,6 +29,22 @@ function readInitialTagsFromUrl(): RecruitTag[] {
   ).slice(0, MAX_INPUT_TAGS);
 }
 
+function filterSearchedOperators(
+  dataset: RecruitDataset | null,
+  operatorSearch: string,
+) {
+  if (!dataset) return [];
+  const q = operatorSearch.trim().toLowerCase();
+  const list = [...dataset.operators].sort((a, b) => a.rarity - b.rarity);
+  if (!q) return list;
+  return list.filter(
+    (op) =>
+      op.name.toLowerCase().includes(q) ||
+      op.operatorClass.includes(q) ||
+      op.tags.some((t) => t.toLowerCase().includes(q)),
+  );
+}
+
 export function RecruitPage({ dataset, loading, loadError }: RecruitPageProps) {
   const [selectedTags, setSelectedTags] = useState<RecruitTag[]>(
     readInitialTagsFromUrl,
@@ -47,7 +63,7 @@ export function RecruitPage({ dataset, loading, loadError }: RecruitPageProps) {
     window.history.replaceState(null, '', url);
   }, [selectedTags]);
 
-  const handleToggleTag = useCallback((tag: RecruitTag) => {
+  const handleToggleTag = (tag: RecruitTag) => {
     setSelectedTags((prev) => {
       if (prev.includes(tag)) {
         return prev.filter((t) => t !== tag);
@@ -57,33 +73,25 @@ export function RecruitPage({ dataset, loading, loadError }: RecruitPageProps) {
       }
       return [...prev, tag];
     });
-  }, []);
+  };
 
-  const handleClearAll = useCallback(() => {
+  const handleClearAll = () => {
     setSelectedTags([]);
-  }, []);
+  };
 
-  const handleTagsDetected = useCallback((tags: RecruitTag[]) => {
+  const handleTagsDetected = (tags: RecruitTag[]) => {
     setSelectedTags(tags.slice(0, MAX_INPUT_TAGS));
-  }, []);
+  };
 
-  const combinations = useMemo(() => {
-    if (!dataset || selectedTags.length === 0) return [];
-    return calculateRecruitCombinations(dataset.operators, selectedTags);
-  }, [dataset, selectedTags]);
+  const combinations =
+    dataset && selectedTags.length > 0
+      ? calculateRecruitCombinations(dataset.operators, selectedTags)
+      : [];
 
-  const searchedOperators = useMemo(() => {
-    if (!dataset) return [];
-    const q = operatorSearch.trim().toLowerCase();
-    const list = [...dataset.operators].sort((a, b) => a.rarity - b.rarity);
-    if (!q) return list;
-    return list.filter(
-      (op) =>
-        op.name.toLowerCase().includes(q) ||
-        op.operatorClass.includes(q) ||
-        op.tags.some((t) => t.toLowerCase().includes(q)),
-    );
-  }, [dataset, operatorSearch]);
+  const searchedOperators = useMemo(
+    () => filterSearchedOperators(dataset, operatorSearch),
+    [dataset, operatorSearch],
+  );
 
   if (loading) {
     return (

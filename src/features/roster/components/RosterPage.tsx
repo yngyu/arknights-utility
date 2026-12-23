@@ -20,7 +20,7 @@ import {
   RARITY_DESC_ORDER,
   serializeOwnedOperatorsExport,
 } from '../storage.ts';
-import type { OperatorDataset } from '../types.ts';
+import type { Operator, OperatorDataset } from '../types.ts';
 import type { OwnedOperatorsState } from '../useOwnedOperators.ts';
 import { ImportModal } from './ImportModal.tsx';
 import { OperatorToggleTile } from './OperatorToggleTile.tsx';
@@ -40,11 +40,71 @@ interface StatusBanner {
   undoSnapshot?: Set<string>;
 }
 
+const EMPTY_OPERATORS: readonly Operator[] = [];
+
 function formatDateStamp(date: Date): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');
   return `${y}${m}${d}`;
+}
+
+function countOwnedValid(
+  ownedIds: ReadonlySet<string>,
+  validIds: ReadonlySet<string>,
+): number {
+  let count = 0;
+  for (const id of ownedIds) {
+    if (validIds.has(id)) count += 1;
+  }
+  return count;
+}
+
+function computeRarityCounts(
+  operators: readonly Operator[],
+  ownedIds: ReadonlySet<string>,
+): Map<Rarity, { owned: number; total: number }> {
+  const map = new Map<Rarity, { owned: number; total: number }>();
+  for (const r of RARITY_DESC_ORDER) {
+    map.set(r, { owned: 0, total: 0 });
+  }
+  for (const op of operators) {
+    const entry = map.get(op.rarity);
+    if (!entry) continue;
+    entry.total += 1;
+    if (ownedIds.has(op.id)) {
+      entry.owned += 1;
+    }
+  }
+  return map;
+}
+
+function filterOperators(
+  operators: readonly Operator[],
+  searchQuery: string,
+  selectedClass: OperatorClass | 'all',
+  ownershipFilter: OwnershipFilter,
+  ownedIds: ReadonlySet<string>,
+): Operator[] {
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  return operators.filter((op) => {
+    if (selectedClass !== 'all' && op.operatorClass !== selectedClass) {
+      return false;
+    }
+    if (ownershipFilter === 'owned' && !ownedIds.has(op.id)) {
+      return false;
+    }
+    if (ownershipFilter === 'unowned' && ownedIds.has(op.id)) {
+      return false;
+    }
+    if (normalizedQuery) {
+      const matchName = op.name.toLowerCase().includes(normalizedQuery);
+      const matchSub = op.subClass.toLowerCase().includes(normalizedQuery);
+      const matchClass = op.operatorClass.includes(normalizedQuery);
+      if (!matchName && !matchSub && !matchClass) return false;
+    }
+    return true;
+  });
 }
 
 export function RosterPage({
@@ -63,67 +123,29 @@ export function RosterPage({
   const [copiedJson, setCopiedJson] = useState(false);
   const [banner, setBanner] = useState<StatusBanner | null>(null);
 
-  const operators = dataset?.operators ?? [];
+  const operators = dataset?.operators ?? EMPTY_OPERATORS;
 
-  const validOperatorIdSet = useMemo(
-    () => new Set(operators.map((op) => op.id)),
-    [operators],
-  );
-
-  const ownedValidCount = useMemo(() => {
-    let count = 0;
-    for (const id of roster.ownedIds) {
-      if (validOperatorIdSet.has(id)) count += 1;
-    }
-    return count;
-  }, [roster.ownedIds, validOperatorIdSet]);
+  const validOperatorIdSet = new Set(operators.map((op) => op.id));
+  const ownedValidCount = countOwnedValid(roster.ownedIds, validOperatorIdSet);
 
   const allSelected =
     operators.length > 0 && ownedValidCount === operators.length;
   const noneSelected = ownedValidCount === 0;
 
-  const rarityCounts = useMemo(() => {
-    const map = new Map<Rarity, { owned: number; total: number }>();
-    for (const r of RARITY_DESC_ORDER) {
-      map.set(r, { owned: 0, total: 0 });
-    }
-    for (const op of operators) {
-      const entry = map.get(op.rarity);
-      if (!entry) continue;
-      entry.total += 1;
-      if (roster.ownedIds.has(op.id)) {
-        entry.owned += 1;
-      }
-    }
-    return map;
-  }, [operators, roster.ownedIds]);
-
-  const filteredOperators = useMemo(() => {
-    const normalizedQuery = searchQuery.trim().toLowerCase();
-    return operators.filter((op) => {
-      if (selectedClass !== 'all' && op.operatorClass !== selectedClass) {
-        return false;
-      }
-      if (ownershipFilter === 'owned' && !roster.ownedIds.has(op.id)) {
-        return false;
-      }
-      if (ownershipFilter === 'unowned' && roster.ownedIds.has(op.id)) {
-        return false;
-      }
-      if (normalizedQuery) {
-        const matchName = op.name.toLowerCase().includes(normalizedQuery);
-        const matchSub = op.subClass.toLowerCase().includes(normalizedQuery);
-        const matchClass = op.operatorClass.includes(normalizedQuery);
-        if (!matchName && !matchSub && !matchClass) return false;
-      }
-      return true;
-    });
-  }, [operators, searchQuery, selectedClass, ownershipFilter, roster.ownedIds]);
-
-  const sections = useMemo(
-    () => groupOperatorsByRarityAndClass(filteredOperators),
-    [filteredOperators],
+  const rarityCounts = useMemo(
+    () => computeRarityCounts(operators, roster.ownedIds),
+    [operators, roster.ownedIds],
   );
+  const sections = useMemo(() => {
+    const filteredOperators = filterOperators(
+      operators,
+      searchQuery,
+      selectedClass,
+      ownershipFilter,
+      roster.ownedIds,
+    );
+    return groupOperatorsByRarityAndClass(filteredOperators);
+  }, [operators, searchQuery, selectedClass, ownershipFilter, roster.ownedIds]);
 
   const handleSelectAll = () => {
     const snapshot = new Set(roster.ownedIds);
