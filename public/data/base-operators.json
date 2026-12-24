@@ -1,7 +1,7 @@
 {
   "sourceUrl": "https://arknights.wikiru.jp/?%E5%9F%BA%E5%9C%B0%E3%82%B9%E3%82%AD%E3%83%AB",
   "gameDataSourceUrl": "https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/jp/gamedata/excel/building_data.json",
-  "operatorCount": 420,
+  "operatorCount": 421,
   "operators": [
     {
       "id": "op-3a5be3b5d7",
@@ -1349,6 +1349,35 @@
           "buffName": "DIY・源岩",
           "roomType": "WORKSHOP",
           "description": "加工所で源岩系素材を加工時、副産物の入手確率+90%"
+        }
+      ]
+    },
+    {
+      "id": "op-9176291a92",
+      "aliasIds": [],
+      "gameId": "char_4230_mcnist",
+      "name": "メカニスト",
+      "rarity": 6,
+      "operatorClass": "重装",
+      "iconPath": "/img/operators/op-9176291a92.webp",
+      "wikiUrl": "https://arknights.wikiru.jp/?%E3%83%A1%E3%82%AB%E3%83%8B%E3%82%B9%E3%83%88",
+      "isSpChar": false,
+      "isRobot": false,
+      "baseTags": [
+        "elite_op"
+      ],
+      "skills": [
+        {
+          "buffId": "manu_formula_spd[011]",
+          "buffName": "作戦記録指導",
+          "roomType": "MANUFACTURE",
+          "description": "製造所配置時、作戦記録製造の製造効率+30%"
+        },
+        {
+          "buffId": "manu_prod_cost_min[001]",
+          "buffName": "「十分寝た」",
+          "roomType": "MANUFACTURE",
+          "description": "製造所配置時、1回の勤務時間が12時間に達した場合、製造効率+10%"
         }
       ]
     },
