@@ -38,10 +38,13 @@ const WIKIRU_BASE_URL = 'https://arknights.wikiru.jp/';
 const CHARACTER_LIST_URL = `${WIKIRU_BASE_URL}?%E3%82%AD%E3%83%A3%E3%83%A9%E3%82%AF%E3%82%BF%E3%83%BC%E4%B8%80%E8%A6%A7`;
 const RECRUIT_PAGE_URL = `${WIKIRU_BASE_URL}?%E5%85%AC%E9%96%8B%E6%B1%82%E4%BA%BA`;
 const BASE_SKILL_PAGE_URL = `${WIKIRU_BASE_URL}?%E5%9F%BA%E5%9C%B0%E3%82%B9%E3%82%AD%E3%83%AB`;
-const GAMEDATA_BASE_URL =
-  'https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/jp/gamedata/excel';
+const GAMEDATA_REPO = 'ArknightsAssets/ArknightsGamedata';
+const GAMEDATA_REF = 'master';
+const GAMEDATA_BASE_PATH = 'jp/gamedata/excel';
+const GAMEDATA_BASE_URL = `https://raw.githubusercontent.com/${GAMEDATA_REPO}/${GAMEDATA_REF}/${GAMEDATA_BASE_PATH}`;
+const BUILDING_DATA_PATH = `${GAMEDATA_BASE_PATH}/building_data.json`;
+const CHARACTER_TABLE_PATH = `${GAMEDATA_BASE_PATH}/character_table.json`;
 const BUILDING_DATA_URL = `${GAMEDATA_BASE_URL}/building_data.json`;
-const CHARACTER_TABLE_URL = `${GAMEDATA_BASE_URL}/character_table.json`;
 const USER_AGENT =
   'arknights-utility-sync/1.0 (+https://github.com/yngyu/arknights-utility)';
 
@@ -171,6 +174,7 @@ function normalizeImageUrl(src: string | undefined): string | null {
 interface FetchRetryOptions {
   maxAttempts?: number;
   timeoutMs?: number;
+  headers?: Record<string, string>;
 }
 
 async function fetchResourceWithRetry<T>(
@@ -180,11 +184,15 @@ async function fetchResourceWithRetry<T>(
 ): Promise<T> {
   const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_FETCH_ATTEMPTS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const headers: Record<string, string> = {
+    'User-Agent': USER_AGENT,
+    ...options.headers,
+  };
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const res = await fetch(url, {
-        headers: { 'User-Agent': USER_AGENT },
+        headers,
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) {
@@ -231,6 +239,47 @@ async function fetchJson<T>(
     (res) => res.json() as Promise<T>,
     options,
   );
+}
+
+async function fetchGameDataJson<T>(relativePath: string): Promise<T> {
+  const githubToken = process.env.GITHUB_TOKEN?.trim();
+  const apiCandidate = {
+    url: `https://api.github.com/repos/${GAMEDATA_REPO}/contents/${relativePath}?ref=${GAMEDATA_REF}`,
+    options: {
+      headers: {
+        Accept: 'application/vnd.github.raw+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        ...(githubToken ? { Authorization: `Bearer ${githubToken}` } : {}),
+      },
+    } satisfies FetchRetryOptions,
+  };
+  const rawCandidate = {
+    url: `https://raw.githubusercontent.com/${GAMEDATA_REPO}/${GAMEDATA_REF}/${relativePath}`,
+    options: {} satisfies FetchRetryOptions,
+  };
+
+  // Prefer GitHub Contents API when GITHUB_TOKEN is available (avoids raw.githubusercontent.com 503 throttling on CI runners)
+  const candidates = githubToken
+    ? [apiCandidate, rawCandidate]
+    : [rawCandidate, apiCandidate];
+
+  let lastError: unknown;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    try {
+      return await fetchJson<T>(candidate.url, candidate.options);
+    } catch (err) {
+      lastError = err;
+      if (i + 1 < candidates.length) {
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `Game data fetch failed from ${candidate.url} (${reason}); falling back to ${candidates[i + 1].url}...`,
+        );
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 async function fetchAndParseWikiruPage<T>(
@@ -1222,8 +1271,8 @@ async function main(): Promise<void> {
     `Fetching RIIC base skill data from ${BUILDING_DATA_URL} & ${BASE_SKILL_PAGE_URL} ...`,
   );
   const [buildingData, characterTable, wikiruFactions] = await Promise.all([
-    fetchJson<GameBuildingData>(BUILDING_DATA_URL),
-    fetchJson<Record<string, GameCharacterEntry>>(CHARACTER_TABLE_URL),
+    fetchGameDataJson<GameBuildingData>(BUILDING_DATA_PATH),
+    fetchGameDataJson<Record<string, GameCharacterEntry>>(CHARACTER_TABLE_PATH),
     fetchAndParseWikiruPage(
       'base skill page',
       BASE_SKILL_PAGE_URL,
