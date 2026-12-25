@@ -12,6 +12,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "sync-data": "tsx scripts/sync-data.ts",
+    "sync-icons": "tsx scripts/sync-data.ts --icons-only",
     "lint": "biome lint .",
     "format": "biome format --write .",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.scripts.json --noEmit",

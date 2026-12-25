@@ -35,6 +35,7 @@ jobs:
           cache: pnpm
 
       - name: Restore operator icons cache
+        id: icons-cache
         uses: actions/cache/restore@v6
         with:
           path: public/img/operators
@@ -47,6 +48,13 @@ jobs:
 
       - name: Sync operator data & icons
         run: pnpm run sync-data
+
+      - name: Save operator icons cache
+        if: steps.icons-cache.outputs.cache-matched-key != format('operator-icons-{0}', hashFiles('public/data/operators.json'))
+        uses: actions/cache/save@v6
+        with:
+          path: public/img/operators
+          key: operator-icons-${{ hashFiles('public/data/operators.json') }}
 
       - name: Commit and push if changed
         id: commit

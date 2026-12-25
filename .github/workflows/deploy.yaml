@@ -58,8 +58,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Sync operator data & icons
-        run: pnpm run sync-data
+      - name: Sync operator icons
+        run: pnpm run sync-icons
 
       - name: Build
         run: pnpm run build

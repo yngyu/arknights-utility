@@ -1,5 +1,12 @@
 import { createHash } from 'node:crypto';
-import { access, mkdir, readdir, unlink, writeFile } from 'node:fs/promises';
+import {
+  access,
+  mkdir,
+  readdir,
+  readFile,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as cheerio from 'cheerio';
@@ -58,6 +65,67 @@ const CLASS_ORDER = new Map<string, number>(
 
 const forceIcons = process.argv.includes('--force-icons');
 const skipIcons = process.argv.includes('--skip-icons');
+const iconsOnly = process.argv.includes('--icons-only');
+
+const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_FETCH_ATTEMPTS = 4;
+const WIKIRU_PARSE_MAX_ATTEMPTS = 4;
+const RETRYABLE_HTTP_STATUSES = new Set([
+  408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524,
+]);
+
+class HttpStatusError extends Error {
+  readonly status: number;
+  readonly retryAfterMs: number | null;
+
+  constructor(url: string, status: number, retryAfterMs: number | null) {
+    super(`Failed to fetch ${url}: HTTP ${status}`);
+    this.name = 'HttpStatusError';
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+class WikiruUnexpectedHtmlError extends Error {
+  constructor(message: string, html: string) {
+    super(`${message} (${summarizeHtml(html)})`);
+    this.name = 'WikiruUnexpectedHtmlError';
+  }
+}
+
+function summarizeHtml(html: string): string {
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch?.[1]?.replace(/\s+/g, ' ').trim() ?? '(no title)';
+  const textPreview = html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+  return `length=${html.length}, title=${JSON.stringify(title)}, preview=${JSON.stringify(textPreview)}`;
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const seconds = Number(headerValue);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(Math.max(seconds * 1_000, 1_000), 30_000);
+  }
+  const dateMs = Date.parse(headerValue);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) {
+      return Math.min(Math.max(delta, 1_000), 30_000);
+    }
+  }
+  return null;
+}
+
+function computeBackoffMs(attempt: number, baseMs: number): number {
+  const jitter = Math.floor(Math.random() * 1_000);
+  return baseMs * 2 ** (attempt - 1) + jitter;
+}
 
 function makeOperatorId(wikiPageKey: string): string {
   const hash = createHash('sha256')
@@ -83,6 +151,16 @@ function decodeWikiPageFromHref(href: string | undefined): string | null {
   }
 }
 
+function decodeWikiPageFromUrl(wikiUrl: string): string | null {
+  try {
+    const parsed = new URL(wikiUrl);
+    if (!parsed.search || parsed.search.length <= 1) return null;
+    return decodeURIComponent(parsed.search.slice(1));
+  } catch {
+    return null;
+  }
+}
+
 function normalizeImageUrl(src: string | undefined): string | null {
   if (!src) return null;
   if (src.startsWith('data:')) return null;
@@ -90,24 +168,96 @@ function normalizeImageUrl(src: string | undefined): string | null {
   return new URL(src.replace(/^\.?\//, ''), WIKIRU_BASE_URL).toString();
 }
 
-async function fetchText(url: string): Promise<string> {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': USER_AGENT },
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
-  }
-  return res.text();
+interface FetchRetryOptions {
+  maxAttempts?: number;
+  timeoutMs?: number;
 }
 
-async function fetchJson<T>(url: string): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': USER_AGENT },
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
+async function fetchResourceWithRetry<T>(
+  url: string,
+  readBody: (res: Response) => Promise<T>,
+  options: FetchRetryOptions = {},
+): Promise<T> {
+  const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_FETCH_ATTEMPTS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+        await res.body?.cancel();
+        throw new HttpStatusError(url, res.status, retryAfterMs);
+      }
+      return await readBody(res);
+    } catch (err) {
+      const isRetryable =
+        !(err instanceof HttpStatusError) ||
+        RETRYABLE_HTTP_STATUSES.has(err.status);
+      if (!isRetryable || attempt >= maxAttempts) {
+        throw err;
+      }
+      const delayMs =
+        err instanceof HttpStatusError && err.retryAfterMs !== null
+          ? err.retryAfterMs
+          : computeBackoffMs(attempt, 2_000);
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `Fetch attempt ${attempt}/${maxAttempts} failed (${reason}); retrying in ${(delayMs / 1_000).toFixed(1)}s...`,
+      );
+      await sleep(delayMs);
+    }
   }
-  return res.json() as Promise<T>;
+
+  throw new Error(`Unreachable: failed to fetch ${url}`);
+}
+
+async function fetchText(
+  url: string,
+  options?: FetchRetryOptions,
+): Promise<string> {
+  return fetchResourceWithRetry(url, (res) => res.text(), options);
+}
+
+async function fetchJson<T>(
+  url: string,
+  options?: FetchRetryOptions,
+): Promise<T> {
+  return fetchResourceWithRetry(
+    url,
+    (res) => res.json() as Promise<T>,
+    options,
+  );
+}
+
+async function fetchAndParseWikiruPage<T>(
+  label: string,
+  url: string,
+  parse: (html: string) => T,
+): Promise<T> {
+  for (let attempt = 1; attempt <= WIKIRU_PARSE_MAX_ATTEMPTS; attempt++) {
+    const html = await fetchText(url);
+    try {
+      return parse(html);
+    } catch (err) {
+      if (
+        !(err instanceof WikiruUnexpectedHtmlError) ||
+        attempt >= WIKIRU_PARSE_MAX_ATTEMPTS
+      ) {
+        throw err;
+      }
+      const delayMs = computeBackoffMs(attempt, 3_000);
+      console.warn(
+        `Unexpected HTML for ${label} on attempt ${attempt}/${WIKIRU_PARSE_MAX_ATTEMPTS}: ${err.message}; retrying in ${(delayMs / 1_000).toFixed(1)}s...`,
+      );
+      await sleep(delayMs);
+    }
+  }
+
+  throw new Error(`Unreachable: failed to fetch and parse ${label}`);
 }
 
 const VALID_BASE_ROOMS = new Set<string>([
@@ -324,6 +474,13 @@ function parseWikiruBaseFactionTooltips(
     }
   }
 
+  if (tagMembers.size < 10) {
+    throw new WikiruUnexpectedHtmlError(
+      `Parsed only ${tagMembers.size} RIIC faction groups from wikiru (expected >= 10). Aborting.`,
+      html,
+    );
+  }
+
   return tagMembers;
 }
 
@@ -461,13 +618,9 @@ function buildBaseOperators(
 }
 
 async function fetchBuffer(url: string): Promise<Buffer> {
-  const res = await fetch(url, {
-    headers: { 'User-Agent': USER_AGENT },
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
-  }
-  return Buffer.from(await res.arrayBuffer());
+  return fetchResourceWithRetry(url, async (res) =>
+    Buffer.from(await res.arrayBuffer()),
+  );
 }
 
 async function fileExists(filePath: string): Promise<boolean> {
@@ -521,7 +674,7 @@ async function findIconFromOperatorPage(
   wikiUrl: string,
 ): Promise<string | null> {
   try {
-    const html = await fetchText(wikiUrl);
+    const html = await fetchText(wikiUrl, { maxAttempts: 2 });
     const $ = cheerio.load(html);
     let candidate: string | null = null;
 
@@ -639,8 +792,9 @@ function parseCharacterListPage(html: string): {
   });
 
   if (operators.length < 300) {
-    throw new Error(
+    throw new WikiruUnexpectedHtmlError(
       `Parsed only ${operators.length} operators from character list (expected >= 300). Aborting.`,
+      html,
     );
   }
 
@@ -671,8 +825,9 @@ function parseRecruitPage(html: string): {
 
   const $table = $('#sortabletable1');
   if ($table.length === 0) {
-    throw new Error(
+    throw new WikiruUnexpectedHtmlError(
       'Could not find #sortabletable1 on wikiru recruit page. HTML structure may have changed.',
+      html,
     );
   }
 
@@ -788,8 +943,9 @@ function parseRecruitPage(html: string): {
   });
 
   if (operators.length < 100) {
-    throw new Error(
+    throw new WikiruUnexpectedHtmlError(
       `Parsed only ${operators.length} recruit operators (expected >= 100). Aborting.`,
+      html,
     );
   }
 
@@ -894,22 +1050,109 @@ async function syncAllIcons(
   return iconPathById;
 }
 
+async function syncIconsOnly(): Promise<void> {
+  const [operatorDataset, recruitDataset] = await Promise.all([
+    readFile(OPERATORS_OUTPUT_PATH, 'utf-8').then(
+      (text) => JSON.parse(text) as OperatorDataset,
+    ),
+    readFile(RECRUIT_OUTPUT_PATH, 'utf-8').then(
+      (text) => JSON.parse(text) as RecruitDataset,
+    ),
+  ]);
+
+  const iconTargets: IconSyncTarget[] = [];
+  const seenTargetIds = new Set<string>();
+  for (const op of [
+    ...operatorDataset.operators,
+    ...recruitDataset.operators,
+  ]) {
+    if (!op.iconPath || seenTargetIds.has(op.id)) continue;
+    seenTargetIds.add(op.id);
+    iconTargets.push({
+      id: op.id,
+      name: op.name,
+      wikiPageKey: decodeWikiPageFromUrl(op.wikiUrl) ?? op.name,
+      wikiUrl: op.wikiUrl,
+    });
+  }
+
+  await mkdir(ICONS_OUTPUT_DIR, { recursive: true });
+
+  const missingTargets: IconSyncTarget[] = [];
+  const expectedFiles = new Set<string>();
+  for (const target of iconTargets) {
+    const filename = `${target.id}.webp`;
+    expectedFiles.add(filename);
+    if (
+      forceIcons ||
+      !(await fileExists(path.join(ICONS_OUTPUT_DIR, filename)))
+    ) {
+      missingTargets.push(target);
+    }
+  }
+
+  if (missingTargets.length === 0) {
+    const existingFiles = await readdir(ICONS_OUTPUT_DIR);
+    for (const file of existingFiles) {
+      if (file.endsWith('.webp') && !expectedFiles.has(file)) {
+        await unlink(path.join(ICONS_OUTPUT_DIR, file));
+      }
+    }
+    console.log(
+      `All ${iconTargets.length} operator icons already cached. Skipping network fetches.`,
+    );
+    return;
+  }
+
+  console.log(
+    `${missingTargets.length} operator icon(s) missing from cache; fetching icon mappings from wikiru...`,
+  );
+  const { iconMap: charIconMap } = await fetchAndParseWikiruPage(
+    'character list',
+    CHARACTER_LIST_URL,
+    parseCharacterListPage,
+  );
+  const { iconMap: recruitIconMap } = await fetchAndParseWikiruPage(
+    'recruitment page',
+    RECRUIT_PAGE_URL,
+    parseRecruitPage,
+  );
+
+  const mergedIconMap = new Map<string, string>(recruitIconMap);
+  for (const [key, url] of charIconMap) {
+    mergedIconMap.set(key, url);
+  }
+
+  await syncAllIcons(iconTargets, mergedIconMap);
+}
+
 async function main(): Promise<void> {
+  if (iconsOnly) {
+    await syncIconsOnly();
+    return;
+  }
+
   console.log(`Fetching character list from ${CHARACTER_LIST_URL} ...`);
-  const charHtml = await fetchText(CHARACTER_LIST_URL);
   const { operators: allEntries, iconMap: charIconMap } =
-    parseCharacterListPage(charHtml);
+    await fetchAndParseWikiruPage(
+      'character list',
+      CHARACTER_LIST_URL,
+      parseCharacterListPage,
+    );
   console.log(
     `Parsed ${allEntries.length} JP operators, icons mapped: ${charIconMap.size}`,
   );
 
   console.log(`Fetching recruitment data from ${RECRUIT_PAGE_URL} ...`);
-  const recruitHtml = await fetchText(RECRUIT_PAGE_URL);
   const {
     sourceUpdatedAt,
     operators: recruitEntries,
     iconMap: recruitIconMap,
-  } = parseRecruitPage(recruitHtml);
+  } = await fetchAndParseWikiruPage(
+    'recruitment page',
+    RECRUIT_PAGE_URL,
+    parseRecruitPage,
+  );
   console.log(
     `Parsed ${recruitEntries.length} recruit operators (wikiru last updated: ${sourceUpdatedAt ?? 'unknown'}), icons mapped: ${recruitIconMap.size}`,
   );
@@ -978,12 +1221,15 @@ async function main(): Promise<void> {
   console.log(
     `Fetching RIIC base skill data from ${BUILDING_DATA_URL} & ${BASE_SKILL_PAGE_URL} ...`,
   );
-  const [buildingData, characterTable, baseSkillHtml] = await Promise.all([
+  const [buildingData, characterTable, wikiruFactions] = await Promise.all([
     fetchJson<GameBuildingData>(BUILDING_DATA_URL),
     fetchJson<Record<string, GameCharacterEntry>>(CHARACTER_TABLE_URL),
-    fetchText(BASE_SKILL_PAGE_URL),
+    fetchAndParseWikiruPage(
+      'base skill page',
+      BASE_SKILL_PAGE_URL,
+      parseWikiruBaseFactionTooltips,
+    ),
   ]);
-  const wikiruFactions = parseWikiruBaseFactionTooltips(baseSkillHtml);
   console.log(
     `Parsed ${wikiruFactions.size} verified RIIC faction groups from wikiru`,
   );
