@@ -1,9 +1,8 @@
 name: Sync Data
 
 on:
-  schedule:
-    # Daily at 16:00 JST (07:00 UTC)
-    - cron: "0 7 * * *"
+  # Daily scheduled sync runs as a Kubernetes CronJob in yngyu/k8s-manifest (arknights-utility)
+  # to avoid GitHub-hosted runner IP bot-verification blocks on arknights.wikiru.jp.
   workflow_dispatch:
 
 concurrency:
@@ -34,15 +33,6 @@ jobs:
           node-version: 26
           cache: pnpm
 
-      - name: Restore operator icons cache
-        id: icons-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: public/img/operators
-          key: operator-icons-${{ hashFiles('public/data/operators.json') }}
-          restore-keys: |
-            operator-icons-
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -50,13 +40,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: pnpm run sync-data
-
-      - name: Save operator icons cache
-        if: steps.icons-cache.outputs.cache-matched-key != format('operator-icons-{0}', hashFiles('public/data/operators.json'))
-        uses: actions/cache/save@v6
-        with:
-          path: public/img/operators
-          key: operator-icons-${{ hashFiles('public/data/operators.json') }}
 
       - name: Commit and push if changed
         id: commit

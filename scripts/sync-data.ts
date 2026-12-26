@@ -70,6 +70,12 @@ const forceIcons = process.argv.includes('--force-icons');
 const skipIcons = process.argv.includes('--skip-icons');
 const iconsOnly = process.argv.includes('--icons-only');
 
+const DEFAULT_ICON_CACHE_BASE_URL = 'https://arknights-utility.pages.dev';
+const ICON_CACHE_BASE_URL = (
+  process.env.ICON_CACHE_BASE_URL ?? DEFAULT_ICON_CACHE_BASE_URL
+).replace(/\/+$/, '');
+const ICON_CACHE_CONCURRENCY = 16;
+
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_FETCH_ATTEMPTS = 4;
 const WIKIRU_PARSE_MAX_ATTEMPTS = 4;
@@ -90,10 +96,28 @@ class HttpStatusError extends Error {
 }
 
 class WikiruUnexpectedHtmlError extends Error {
+  readonly isBotChallenge: boolean;
+
   constructor(message: string, html: string) {
     super(`${message} (${summarizeHtml(html)})`);
     this.name = 'WikiruUnexpectedHtmlError';
+    this.isBotChallenge = isAntiBotChallengeHtml(html);
   }
+}
+
+function isAntiBotChallengeHtml(html: string): boolean {
+  return (
+    /<title[^>]*>\s*One moment, please\.\.\.\s*<\/title>/i.test(html) ||
+    html.includes('Please wait while your request is being verified')
+  );
+}
+
+function isWebpBuffer(buf: Buffer): boolean {
+  return (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  );
 }
 
 function summarizeHtml(html: string): string {
@@ -294,6 +318,7 @@ async function fetchAndParseWikiruPage<T>(
     } catch (err) {
       if (
         !(err instanceof WikiruUnexpectedHtmlError) ||
+        err.isBotChallenge ||
         attempt >= WIKIRU_PARSE_MAX_ATTEMPTS
       ) {
         throw err;
@@ -1020,6 +1045,84 @@ interface IconSyncTarget {
   wikiUrl: string;
 }
 
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(concurrency, 1), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const index = cursor;
+        cursor += 1;
+        await worker(items[index]);
+      }
+    }),
+  );
+}
+
+async function tryFetchCachedIconFromSite(
+  filename: string,
+): Promise<Buffer | null> {
+  if (!ICON_CACHE_BASE_URL) return null;
+  const url = `${ICON_CACHE_BASE_URL}/img/operators/${encodeURIComponent(filename)}`;
+  try {
+    const result = await fetchResourceWithRetry(
+      url,
+      async (res) => ({
+        contentType: res.headers.get('content-type') ?? '',
+        buffer: Buffer.from(await res.arrayBuffer()),
+      }),
+      { maxAttempts: 3, timeoutMs: 15_000 },
+    );
+    // Cloudflare Pages SPA fallback serves HTTP 200 text/html for missing paths;
+    // verify both Content-Type and WebP magic bytes.
+    if (
+      result.contentType.toLowerCase().startsWith('image/webp') &&
+      isWebpBuffer(result.buffer)
+    ) {
+      return result.buffer;
+    }
+    return null;
+  } catch (err) {
+    if (err instanceof HttpStatusError && err.status === 404) {
+      return null;
+    }
+    console.warn(`Live-site icon cache lookup failed for ${filename}:`, err);
+    return null;
+  }
+}
+
+async function fetchIconsFromLiveSite(
+  targets: IconSyncTarget[],
+): Promise<Set<string>> {
+  const fetchedIds = new Set<string>();
+  if (targets.length === 0 || !ICON_CACHE_BASE_URL) {
+    return fetchedIds;
+  }
+
+  await runWithConcurrency(targets, ICON_CACHE_CONCURRENCY, async (target) => {
+    const filename = `${target.id}.webp`;
+    const buffer = await tryFetchCachedIconFromSite(filename);
+    if (!buffer) return;
+    await writeFile(path.join(ICONS_OUTPUT_DIR, filename), buffer);
+    fetchedIds.add(target.id);
+  });
+
+  return fetchedIds;
+}
+
+async function cleanupStaleIcons(expectedFiles: Set<string>): Promise<void> {
+  const existingFiles = await readdir(ICONS_OUTPUT_DIR);
+  for (const file of existingFiles) {
+    if (file.endsWith('.webp') && !expectedFiles.has(file)) {
+      await unlink(path.join(ICONS_OUTPUT_DIR, file));
+    }
+  }
+}
+
 async function syncAllIcons(
   targets: IconSyncTarget[],
   iconMap: Map<string, string>,
@@ -1028,30 +1131,68 @@ async function syncAllIcons(
 
   const iconPathById = new Map<string, string | null>();
   const expectedFiles = new Set<string>();
+  const uniqueTargets: IconSyncTarget[] = [];
+  const seenIds = new Set<string>();
+  for (const target of targets) {
+    if (seenIds.has(target.id)) continue;
+    seenIds.add(target.id);
+    uniqueTargets.push(target);
+  }
+
   let downloaded = 0;
-  let cached = 0;
+  let siteCached = 0;
+  let localCached = 0;
   let missing = 0;
 
-  for (const target of targets) {
-    if (iconPathById.has(target.id)) continue;
+  if (skipIcons) {
+    for (const target of uniqueTargets) {
+      const filename = `${target.id}.webp`;
+      const exists = await fileExists(path.join(ICONS_OUTPUT_DIR, filename));
+      if (exists) expectedFiles.add(filename);
+      iconPathById.set(target.id, exists ? `/img/operators/${filename}` : null);
+    }
+    console.log(
+      `Icons synced: downloaded=0, siteCached=0, localCached=0, missing=0`,
+    );
+    return iconPathById;
+  }
 
+  const missingLocally: IconSyncTarget[] = [];
+  for (const target of uniqueTargets) {
     const filename = `${target.id}.webp`;
     const outputFile = path.join(ICONS_OUTPUT_DIR, filename);
     const relativeIconPath = `/img/operators/${filename}`;
 
-    if (skipIcons) {
-      const exists = await fileExists(outputFile);
-      if (exists) expectedFiles.add(filename);
-      iconPathById.set(target.id, exists ? relativeIconPath : null);
-      continue;
-    }
-
     if (!forceIcons && (await fileExists(outputFile))) {
       expectedFiles.add(filename);
-      cached += 1;
+      localCached += 1;
       iconPathById.set(target.id, relativeIconPath);
-      continue;
+    } else {
+      missingLocally.push(target);
     }
+  }
+
+  const siteFetchedIds =
+    !forceIcons && missingLocally.length > 0
+      ? await fetchIconsFromLiveSite(missingLocally)
+      : new Set<string>();
+
+  const toDownloadFromWikiru: IconSyncTarget[] = [];
+  for (const target of missingLocally) {
+    const filename = `${target.id}.webp`;
+    if (siteFetchedIds.has(target.id)) {
+      expectedFiles.add(filename);
+      siteCached += 1;
+      iconPathById.set(target.id, `/img/operators/${filename}`);
+    } else {
+      toDownloadFromWikiru.push(target);
+    }
+  }
+
+  for (const target of toDownloadFromWikiru) {
+    const filename = `${target.id}.webp`;
+    const outputFile = path.join(ICONS_OUTPUT_DIR, filename);
+    const relativeIconPath = `/img/operators/${filename}`;
 
     let iconUrl =
       iconMap.get(target.wikiPageKey) ?? iconMap.get(target.name) ?? null;
@@ -1084,17 +1225,10 @@ async function syncAllIcons(
     }
   }
 
-  if (!skipIcons) {
-    const existingFiles = await readdir(ICONS_OUTPUT_DIR);
-    for (const file of existingFiles) {
-      if (file.endsWith('.webp') && !expectedFiles.has(file)) {
-        await unlink(path.join(ICONS_OUTPUT_DIR, file));
-      }
-    }
-  }
+  await cleanupStaleIcons(expectedFiles);
 
   console.log(
-    `Icons synced: downloaded=${downloaded}, cached=${cached}, missing=${missing}`,
+    `Icons synced: downloaded=${downloaded}, siteCached=${siteCached}, localCached=${localCached}, missing=${missing}`,
   );
   return iconPathById;
 }
@@ -1127,8 +1261,9 @@ async function syncIconsOnly(): Promise<void> {
 
   await mkdir(ICONS_OUTPUT_DIR, { recursive: true });
 
-  const missingTargets: IconSyncTarget[] = [];
+  const missingLocally: IconSyncTarget[] = [];
   const expectedFiles = new Set<string>();
+  let localCached = 0;
   for (const target of iconTargets) {
     const filename = `${target.id}.webp`;
     expectedFiles.add(filename);
@@ -1136,25 +1271,31 @@ async function syncIconsOnly(): Promise<void> {
       forceIcons ||
       !(await fileExists(path.join(ICONS_OUTPUT_DIR, filename)))
     ) {
-      missingTargets.push(target);
+      missingLocally.push(target);
+    } else {
+      localCached += 1;
     }
   }
 
-  if (missingTargets.length === 0) {
-    const existingFiles = await readdir(ICONS_OUTPUT_DIR);
-    for (const file of existingFiles) {
-      if (file.endsWith('.webp') && !expectedFiles.has(file)) {
-        await unlink(path.join(ICONS_OUTPUT_DIR, file));
-      }
-    }
+  const siteFetchedIds =
+    !forceIcons && missingLocally.length > 0
+      ? await fetchIconsFromLiveSite(missingLocally)
+      : new Set<string>();
+
+  const stillMissing = missingLocally.filter(
+    (target) => !siteFetchedIds.has(target.id),
+  );
+
+  if (stillMissing.length === 0) {
+    await cleanupStaleIcons(expectedFiles);
     console.log(
-      `All ${iconTargets.length} operator icons already cached. Skipping network fetches.`,
+      `Icons ready: siteCached=${siteFetchedIds.size}, localCached=${localCached}, missing=0. Skipping wikiru fetches.`,
     );
     return;
   }
 
   console.log(
-    `${missingTargets.length} operator icon(s) missing from cache; fetching icon mappings from wikiru...`,
+    `${stillMissing.length} operator icon(s) not found locally or on ${ICON_CACHE_BASE_URL || 'live site'}; fetching icon mappings from wikiru...`,
   );
   const { iconMap: charIconMap } = await fetchAndParseWikiruPage(
     'character list',

@@ -47,14 +47,6 @@ jobs:
           node-version: 26
           cache: pnpm
 
-      - name: Cache operator icons
-        uses: actions/cache@v6
-        with:
-          path: public/img/operators
-          key: operator-icons-${{ hashFiles('public/data/operators.json') }}
-          restore-keys: |
-            operator-icons-
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
